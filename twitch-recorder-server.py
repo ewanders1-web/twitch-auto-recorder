@@ -23,7 +23,7 @@ from pathlib import Path
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("TWITCH_RECORDER_PORT") or 8765)  # v6.35: env override for tests
-HELPER_VERSION = "6.80"
+HELPER_VERSION = "6.81"
 REC_DIR = Path(
     os.environ.get("TWITCH_RECORDER_REC_DIR") or (Path.home() / "TwitchRecordings")
 ).expanduser()  # v6.35: env override for tests
@@ -4984,6 +4984,7 @@ def self_test():
     _self_test_v678()  # v6.78
     _self_test_v679()  # v6.79
     _self_test_v680()  # v6.80
+    _self_test_v681()  # v6.81
     _self_test_v672()  # v6.72
     _self_test_v673()  # v6.73
     print(json.dumps({"selfTest": "ok", "version": HELPER_VERSION}))
@@ -5174,6 +5175,7 @@ def _pipeline_health_summary():
         "errors": sum(1 for d in dels if d.get("status") == "error"),
         "covered": sum(1 for d in dels if d.get("status") == "covered"),  # v6.50
         "oneCopy": one_copy_enabled(),  # v6.50
+        "sendPriority": send_priority_setting(),  # v6.81
         "sending": bool(DELIVERY_STATE.get("busy")),
         "driveFound": bool(detect_drive_roots()),
         "voiceRetry": _pipeline_retry_snapshot(),  # v6.61
@@ -5208,6 +5210,8 @@ def health_payload():
         "pendingRestart": pending,
         "streamlink": bool(sl),
         "ffmpeg": bool(which_ffmpeg()),
+        "ffprobe": bool(_which_ffprobe()),  # v6.81
+        "ffprobeHint": ffprobe_hint(),  # v6.81: set when ffmpeg is present and ffprobe is not
         "seamless": seamless_available(),
         "demucs": demucs_available(),
         # v6.24: install hint for HTML sticky banner / Convert / History "Need demucs"
@@ -7239,6 +7243,19 @@ def _which_ffprobe():
     return shutil.which("ffprobe") or shutil.which("ffprobe.exe")
 
 
+def ffprobe_hint():
+    """Plain-English line when ffmpeg is installed but ffprobe is not. None when nothing to say.
+
+    v6.81: Demucs reports 'FFmpeg is not installed' when its ffprobe fallback is missing, which
+    used to fail the first FLAC chunk of every job. Chunks now carry a real length, so voice
+    removal still runs; this hint says ffprobe is still worth installing."""
+    if _which_ffprobe() or not which_ffmpeg():
+        return None
+    return ("ffprobe: NOT FOUND next to ffmpeg. Voice removal still runs — Demucs chunks are written "
+            "with a full FLAC length, so it does not need ffprobe. Install ffprobe from the same "
+            "ffmpeg package (Mac: brew install ffmpeg) so Demucs can fall back to it on an odd file.")
+
+
 # v6.80: ffprobe is optional. Some computers have a lone ffmpeg binary (Quiques-Mach-1:
 # ~/bin/ffmpeg with no ffprobe next to it), so every after-stream voice removal failed with
 # "ffprobe not found (install ffmpeg)" (6 streams Nov 17–20, no music parts sent). When ffprobe is
@@ -7400,6 +7417,104 @@ def _wait_disk_ok(job_id, progress):
         log(f"drive-music job={job_id}: disk recovered — resuming")
 
 
+def flac_streaminfo_samples(path):
+    """(sample_rate, total_samples) from a FLAC STREAMINFO block, or (None, None).
+
+    total_samples is 0 when the header does not say how long the file is. ffmpeg's segment
+    muxer writes that 0 on every chunk but the last, and the last chunk inherits the source
+    file's length. Demucs loads via ffprobe first (FileNotFoundError there is reported as
+    'FFmpeg is not installed' when ffprobe is missing) and then torchaudio, which rejects a
+    FLAC whose sample count is 0."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(4) != b"fLaC":
+                return None, None
+            hdr = fh.read(4)
+            if len(hdr) < 4 or (hdr[0] & 0x7F) != 0:
+                return None, None
+            blen = int.from_bytes(hdr[1:4], "big")
+            info = fh.read(min(blen, 34))
+        if len(info) < 18:
+            return None, None
+        word = int.from_bytes(info[10:18], "big")
+        sr = (word >> 44) & ((1 << 20) - 1)
+        total = word & ((1 << 36) - 1)
+        return int(sr), int(total)
+    except OSError:
+        return None, None
+
+
+def flac_header_needs_repair(path, max_secs):
+    """True when this is a FLAC whose STREAMINFO has no sample count, or claims longer than this chunk.
+
+    A file that is not FLAC (or whose header cannot be read) is left alone — the caller already
+    failed the split if ffmpeg did not write chunks."""
+    sr, total = flac_streaminfo_samples(path)
+    if not sr:
+        return False
+    if total <= 0:
+        return True
+    try:
+        limit = float(max_secs) + 5.0  # one FLAC frame past the cut is normal
+    except (TypeError, ValueError):
+        limit = 5.0
+    return (total / float(sr)) > limit
+
+
+def finalize_flac_chunk_headers(ff, chunks, chunk_secs, run):
+    """Re-encode any chunk whose STREAMINFO length is missing or impossibly long.
+
+    run(cmd, timeout) -> (rc, tail). A normal ffmpeg FLAC encode writes the real sample
+    count back into the header, so Demucs can read the chunk with or without ffprobe.
+    Returns how many chunks were rewritten."""
+    fixed = 0
+    for chunk in chunks:
+        chunk = Path(chunk)
+        if not flac_header_needs_repair(chunk, chunk_secs):
+            continue
+        tmp = chunk.with_name(chunk.stem + ".fixing.flac")
+        cmd = [ff, "-nostdin", "-v", "error", "-y", "-i", str(chunk), "-c:a", "flac", str(tmp)]
+        try:
+            rc, tail = run(cmd, 1800)
+            sr, total = flac_streaminfo_samples(tmp)
+            if rc != 0 or not tmp.is_file() or tmp.stat().st_size <= 0 or not sr or total <= 0:
+                raise RuntimeError(
+                    f"flac header repair failed for {chunk.name}: {str(tail)[-300:]}")
+            os.replace(tmp, chunk)
+            fixed += 1
+        finally:
+            try:
+                if tmp.is_file():
+                    tmp.unlink()
+            except OSError:
+                pass
+    if fixed:
+        log(f"flac chunks: rewrote {fixed} header(s) the segment muxer left without a real length")
+    return fixed
+
+
+def segment_sources_to_flac(ff, srcs, chunks_dir, chunk_secs, run):
+    """Split each source into ~chunk_secs FLAC chunks with a real STREAMINFO sample count.
+
+    run(cmd, timeout) -> (rc, tail). The segment muxer is still the one decode pass; chunks
+    whose headers are empty or claim the whole source are re-encoded so the length is filled in."""
+    chunks_dir = Path(chunks_dir)
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    for si, one in enumerate(srcs):
+        cmd = [ff, "-nostdin", "-v", "error", "-y", "-i", str(one), "-vn", "-map", "0:a:0",
+               "-ac", "2", "-ar", "44100", "-c:a", "flac", "-f", "segment",
+               "-segment_time", str(chunk_secs), "-reset_timestamps", "1",
+               str(chunks_dir / f"s{si:03d}c%04d.flac")]
+        rc, tail = run(cmd, 3 * 3600)
+        if rc != 0:
+            raise RuntimeError(f"ffmpeg split failed: {str(tail)[-400:]}")
+    chunks = sorted(p for p in chunks_dir.glob("s*c*.flac") if p.is_file() and ".fixing." not in p.name)
+    if not chunks:
+        raise RuntimeError("ffmpeg split produced no chunks")
+    finalize_flac_chunk_headers(ff, chunks, chunk_secs, run)
+    return chunks
+
+
 def chunked_demucs_no_vocals(job_id, src, work, duration, progress, pct_lo=20.0, pct_hi=90.0):
     """Split src (a path or list of paths, in order) into ~DEMUCS_CHUNK_SECS FLAC chunks,
     demucs each, return ordered no_vocals list."""
@@ -7414,20 +7529,11 @@ def chunked_demucs_no_vocals(job_id, src, work, duration, progress, pct_lo=20.0,
         d.mkdir(parents=True, exist_ok=True)
     est = max(1, int((duration or 0) // DEMUCS_CHUNK_SECS) + (1 if (duration or 0) % DEMUCS_CHUNK_SECS else 0))
     progress(f"Splitting into {DEMUCS_CHUNK_SECS // 60 or 1}-min chunks (~{est})…", pct_lo - 2)
-    for si, one in enumerate(srcs):
-        rc, tail = _job_run_proc(
-            job_id,
-            [ff, "-nostdin", "-v", "error", "-y", "-i", str(one), "-vn", "-map", "0:a:0",
-             "-ac", "2", "-ar", "44100", "-c:a", "flac", "-f", "segment",
-             "-segment_time", str(DEMUCS_CHUNK_SECS), "-reset_timestamps", "1",
-             str(chunks_dir / f"s{si:03d}c%04d.flac")],
-            timeout=3 * 3600,
-        )
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg split failed: {tail[-400:]}")
-    chunks = sorted(chunks_dir.glob("s*c*.flac"))
-    if not chunks:
-        raise RuntimeError("ffmpeg split produced no chunks")
+    # v6.81: segment-muxer FLAC leaves the first chunks with total_samples=0 (Demucs then
+    # needs ffprobe). Re-encode those so every chunk header carries its real length.
+    chunks = segment_sources_to_flac(
+        ff, srcs, chunks_dir, DEMUCS_CHUNK_SECS,
+        lambda cmd, timeout=3 * 3600: _job_run_proc(job_id, cmd, timeout=timeout))
     n = len(chunks)
     base_cmd = demucs_cmd_base()  # v6.56
     span = pct_hi - pct_lo
@@ -7730,8 +7836,13 @@ try:
 except ValueError:
     TALKONLY_CUTOFF = 0.33
 TALKONLY_AUTOINSTALL = os.environ.get("TWITCH_RECORDER_TALKONLY_AUTOINSTALL", "1") != "0"
+# v6.81: a False probe used to stick until the helper restarted, so installing speechbrain
+# later never turned Talk only on. True stays cached (it does not uninstall itself); a False
+# answer is checked again after this many seconds, and every Talk only job forces a fresh probe.
+TALKONLY_RECHECK_SECS = _env_secs("TWITCH_RECORDER_TALKONLY_RECHECK_SECS", 300, 0)
 TALKONLY_STATE = {
     "speechbrain": None,  # True/False after probe
+    "probedAt": 0.0,
     "installTried": False,
     "installError": None,
     "modelDir": None,
@@ -7787,11 +7898,22 @@ def _probe_speechbrain(py=None):
 
 
 def speechbrain_available(force=False):
-    if TALKONLY_STATE["speechbrain"] is not None and not force:
-        return bool(TALKONLY_STATE["speechbrain"])
+    """True when torch + speechbrain import. A failed check is retried (v6.81) so installing
+    speechbrain later is picked up without restarting the helper; a successful check stays
+    cached until a Talk only job forces a new probe."""
+    now = time.time()
+    cached = TALKONLY_STATE.get("speechbrain")
+    probed = float(TALKONLY_STATE.get("probedAt") or 0)
+    if not force and cached is True:
+        return True
+    if not force and cached is False and (now - probed) < TALKONLY_RECHECK_SECS:
+        return False
     ok, err = _probe_speechbrain()
     TALKONLY_STATE["speechbrain"] = ok
-    if not ok:
+    TALKONLY_STATE["probedAt"] = time.time()
+    if ok:
+        TALKONLY_STATE["lastError"] = None
+    else:
         TALKONLY_STATE["lastError"] = err
     return ok
 
@@ -7799,8 +7921,9 @@ def speechbrain_available(force=False):
 def ensure_speechbrain(progress=None):
     """Install speechbrain into demucs' Python when missing (first talkonly job only).
     v6.72: only reached from a job that resolved to Talk only — Auto / All voices / Fast never
-    install speechbrain or download the ECAPA model."""
-    if speechbrain_available():
+    install speechbrain or download the ECAPA model.
+    v6.81: every job probes again, so a speechbrain installed after the helper started is used."""
+    if speechbrain_available(force=True):
         return True
     if not TALKONLY_AUTOINSTALL:
         TALKONLY_STATE["installError"] = "auto-install disabled (TWITCH_RECORDER_TALKONLY_AUTOINSTALL=0)"
@@ -8277,20 +8400,11 @@ def chunked_demucs_talkonly(job_id, src, work, duration, progress, streamer=None
         d.mkdir(parents=True, exist_ok=True)
     est = max(1, int((duration or 0) // DEMUCS_CHUNK_SECS) + (1 if (duration or 0) % DEMUCS_CHUNK_SECS else 0))
     progress(f"Splitting into {DEMUCS_CHUNK_SECS // 60 or 1}-min chunks (~{est})…", pct_lo - 2)
-    for si, one in enumerate(srcs):
-        rc, tail = _job_run_proc(
-            job_id,
-            [ff, "-nostdin", "-v", "error", "-y", "-i", str(one), "-vn", "-map", "0:a:0",
-             "-ac", "2", "-ar", "44100", "-c:a", "flac", "-f", "segment",
-             "-segment_time", str(DEMUCS_CHUNK_SECS), "-reset_timestamps", "1",
-             str(chunks_dir / f"s{si:03d}c%04d.flac")],
-            timeout=3 * 3600,
-        )
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg split failed: {tail[-400:]}")
-    chunks = sorted(chunks_dir.glob("s*c*.flac"))
-    if not chunks:
-        raise RuntimeError("ffmpeg split produced no chunks")
+    # v6.81: segment-muxer FLAC leaves the first chunks with total_samples=0 (Demucs then
+    # needs ffprobe). Re-encode those so every chunk header carries its real length.
+    chunks = segment_sources_to_flac(
+        ff, srcs, chunks_dir, DEMUCS_CHUNK_SECS,
+        lambda cmd, timeout=3 * 3600: _job_run_proc(job_id, cmd, timeout=timeout))
     n = len(chunks)
     base_cmd = demucs_cmd_base()
     span = max(1.0, (pct_hi - pct_lo) * 0.85)  # leave room for talkonly scoring/render
@@ -9283,6 +9397,11 @@ def _pipeline_load():
         PIPELINE["soloWatch"] = data.get("soloWatch") is not False
         # v6.50: only one computer sends each stream's parts to Drive (default on)
         PIPELINE["oneCopy"] = data.get("oneCopy") is not False
+        # v6.81: per-computer send priority. Missing / null = unset (name order, no Demucs hold).
+        if "sendPriority" in data:
+            PIPELINE["sendPriority"] = _coerce_send_priority(data.get("sendPriority"))
+        else:
+            PIPELINE["sendPriority"] = None
         # v6.45/v6.72: voice-removal quality (auto = All voices when demucs installed, else Fast)
         PIPELINE["voiceQuality"] = _norm_voice_quality(data.get("voiceQuality")) or "auto"
         # v6.69: optional per-streamer override {streamer: talkonly|better|fast}
@@ -10702,7 +10821,7 @@ def _sync_jobs_with_delivery(base, snap):
         msg = f"{n} parts ready — Drive send failed: {snap.get('error')}"
     elif st == "waiting":
         msg = f"Waiting for Drive ({n} part{pl} ready)"
-        if snap.get("fastDeferSince") and snap.get("note"):  # v6.74
+        if (snap.get("fastDeferSince") or snap.get("priorityDeferSince")) and snap.get("note"):  # v6.74 / v6.81
             msg = snap.get("note")
     elif st == "covered":  # v6.50
         msg = snap.get("note") or "Already in Drive from another computer — skipped the duplicate"
@@ -10899,6 +11018,27 @@ def deliver_one(base):
                 QUALITY_ONE_COPY_STATS["sentAfterDefer"] += 1
                 log(f"one-copy quality: {base} sending the Fast copy after all "
                     f"({'hold ran out' if peer else 'no computer with Demucs is still on it'})")
+        # v6.81: same-or-better quality, strictly higher send priority — hold the send the way
+        # Fast holds for All voices. Unset priorities never take this branch.
+        if my_q and _voice_rank(my_q):
+            now_p = time.time()
+            pp = higher_priority_part_peer(target, cov_user, cov_start, cov_dur, my_q, now=now_p)
+            since_p = float(d.get("priorityDeferSince") or 0)
+            action, pname, lim, left = priority_peer_decision(pp, (now_p - since_p) if since_p else 0)
+            if action == "wait":
+                if not since_p:
+                    since_p = now_p
+                    log(f"priority: {base} holding its parts for {pname} (higher send priority, "
+                        f"up to {lim / 60:.0f} min)")
+                how = "it is removing voice" if pp and pp[1] else "it is online and has this stream"
+                return _delivery_update(
+                    base, status="waiting", error=None, target=target, lastAttempt=now_p,
+                    priorityDeferSince=since_p, priorityDeferPeer=pname,
+                    note=(f"Higher send priority: waiting for {pname} to send this stream's parts "
+                          f"({how}); this computer sends in {max(1, round(left / 60))} min if that doesn't happen"))
+            if since_p:
+                log(f"priority: {base} sending its parts "
+                    f"({'hold ran out' if pname else 'the higher-priority computer is no longer on this stream'})")
     _delivery_update(base, status="sending", error=None, target=target, lastAttempt=time.time(), note=None)
     if one_copy:
         write_sent_manifest(target, base, "sending", duration=cov_dur, user=cov_user, start=cov_start, quality=my_q)
@@ -11114,7 +11254,8 @@ def pipeline_status_payload():
                  "autoUpdate": PIPELINE.get("autoUpdate", True) is not False,  # v6.43
                  "voiceQuality": _norm_voice_quality(PIPELINE.get("voiceQuality")) or "auto",  # v6.45/v6.69
                  "userVoiceQuality": dict(PIPELINE.get("userVoiceQuality") or {}),  # v6.69
-                 "oneCopy": PIPELINE.get("oneCopy", True) is not False}  # v6.50
+                 "oneCopy": PIPELINE.get("oneCopy", True) is not False,  # v6.50
+                 "sendPriority": send_priority_setting()}  # v6.81: null when unset
     return {
         "ok": True, "driveFound": bool(roots), "prefs": prefs,
         "resolvedTarget": target, "targetKind": kind, "targetError": err,
@@ -11134,6 +11275,14 @@ def pipeline_status_payload():
 
 def api_pipeline_prefs(body):
     body = body if isinstance(body, dict) else {}
+    new_priority = None
+    set_priority = False
+    if "sendPriority" in body:  # v6.81: validate before any other pref is applied
+        try:
+            new_priority = _coerce_send_priority(body.get("sendPriority"), strict=True)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}, 400
+        set_priority = True
     changed = False
     with PIPELINE_LOCK:
         if "enabled" in body:
@@ -11211,6 +11360,12 @@ def api_pipeline_prefs(body):
                 STATUS_FILE_WAKE.set()
             PIPELINE["oneCopy"] = on
             changed = True
+        if set_priority:  # v6.81
+            if PIPELINE.get("sendPriority") != new_priority:
+                log(f"send priority: {new_priority if new_priority is not None else 'not set'}")
+                STATUS_FILE_WAKE.set()
+            PIPELINE["sendPriority"] = new_priority
+            changed = True
         if "soloWatch" in body:  # v6.49: keep watching when page closed
             # Persist on SOLO_WATCH (dedicated file); also mirror into PIPELINE for status dumps
             on = bool(body.get("soloWatch"))
@@ -11274,7 +11429,7 @@ def _split_and_deliver(job_id, music_path, source, progress, pct=95):
         msg = f"{len(names)} parts ready — Drive send failed: {snap.get('error')}"
     elif st == "covered":  # v6.50
         msg = snap.get("note") or "Already in Drive from another computer — skipped the duplicate"
-    elif snap.get("fastDeferSince") and snap.get("note"):  # v6.74
+    elif (snap.get("fastDeferSince") or snap.get("priorityDeferSince")) and snap.get("note"):  # v6.74 / v6.81
         msg = snap.get("note")
     else:
         msg = f"Waiting for Drive ({len(names)} part{'s' if len(names) != 1 else ''} ready)"
@@ -11323,14 +11478,7 @@ def _pipeline_attempt(job_id):
                                     quality=(_job_get(job_id, "quality")
                                              or resolve_voice_quality(None, username=_job_get(job_id, "username"))[0]))
             if cov:
-                doc, cov_target = cov
-                cbase = music_base_stem(paths[0].name)
-                snap = register_covered_delivery(cbase, doc, cov_target)
-                cmsg = (snap or {}).get("note") or "Already in Drive from another computer — skipped"
-                _set_music_job(job_id, status="done", phase="done", progress=cmsg, progressPct=100,
-                               deliveryStatus="covered", base=cbase, error=None, finishedAt=time.time())
-                log(f"pipeline skipped job={job_id}: {cmsg}")
-                resolve_voice_failure(segs[0] if segs else None, "covered")  # v6.78
+                _finish_covered_pipeline(job_id, segs, paths[0].name, cov[0], cov[1])
                 return
             # Disk-low pause (Auto): wait while under diskWarn instead of starting demucs.
             paused = False
@@ -11342,6 +11490,13 @@ def _pipeline_attempt(job_id):
                 _check_cancel(job_id)
                 time.sleep(5)
             quality = _job_get(job_id, "quality") or resolve_voice_quality(None)[0] or "better"  # v6.45
+            _set_music_job(job_id, status="queued", phase="wait", progress=voice_wait_msg(quality))
+            # v6.81: don't start Demucs while a higher-priority computer that has this stream is on it
+            cov = _wait_priority_demucs(job_id, _job_get(job_id, "username"), paths[0].name,
+                                        total, quality, progress)
+            if cov:
+                _finish_covered_pipeline(job_id, segs, paths[0].name, cov[0], cov[1])
+                return
             _set_music_job(job_id, status="queued", phase="wait", progress=voice_wait_msg(quality))
             while True:
                 _check_cancel(job_id)
@@ -11841,6 +11996,335 @@ def _self_test_v680():
                 PIPELINE["voiceFailures"] = prev
 
 
+def _self_test_v681():
+    """v6.81: send priority (higher first, name breaks ties; unset = today's name order),
+    a top-priority computer that is offline or late, Fast never outranks All voices,
+    FLAC chunk headers the segment muxer leaves empty get a real sample count,
+    and a cached 'no speechbrain' answer is checked again."""
+    import tempfile as _tmp81
+    # synthetic STREAMINFO: 0 samples needs repair; a short honest header does not;
+    # a header that claims the whole source (last segment-muxer chunk) needs repair.
+    def pack(sr, total, ch=2, bps=16):
+        word = ((int(sr) << 44) | ((ch - 1) << 41) | ((bps - 1) << 36)
+                | (int(total) & ((1 << 36) - 1)))
+        info = bytearray(34)
+        info[0:2] = (4096).to_bytes(2, "big")
+        info[2:4] = (4096).to_bytes(2, "big")
+        info[10:18] = word.to_bytes(8, "big")
+        return b"fLaC" + bytes([0x80, 0, 0, 34]) + bytes(info)
+
+    with _tmp81.TemporaryDirectory(prefix="tar-681-hdr-") as td:
+        td = Path(td)
+        z, ok, huge = td / "z.flac", td / "ok.flac", td / "huge.flac"
+        z.write_bytes(pack(44100, 0))
+        ok.write_bytes(pack(44100, 44100 * 10))
+        huge.write_bytes(pack(44100, 44100 * 25))
+        assert flac_streaminfo_samples(z) == (44100, 0)
+        assert flac_streaminfo_samples(ok) == (44100, 441000)
+        assert flac_header_needs_repair(z, 10)
+        assert not flac_header_needs_repair(ok, 10)
+        assert flac_header_needs_repair(huge, 10)  # 25s claimed, chunk cap is 10s
+        assert not flac_header_needs_repair(huge, 600)
+
+    # ffprobe hint when ffmpeg is present and ffprobe is not
+    saved_fp, saved_ff = globals()["_which_ffprobe"], globals()["which_ffmpeg"]
+    try:
+        globals()["_which_ffprobe"] = lambda: None
+        globals()["which_ffmpeg"] = lambda: "/usr/bin/ffmpeg"
+        hint = ffprobe_hint()
+        assert hint and "ffprobe" in hint and "NOT FOUND" in hint, hint
+        globals()["_which_ffprobe"] = lambda: "/usr/bin/ffprobe"
+        assert ffprobe_hint() is None
+    finally:
+        globals()["_which_ffprobe"], globals()["which_ffmpeg"] = saved_fp, saved_ff
+
+    # speechbrain: a False answer expires; a Talk only job forces a new probe
+    prev_state = dict(TALKONLY_STATE)
+    prev_probe = globals()["_probe_speechbrain"]
+    prev_ttl = TALKONLY_RECHECK_SECS
+    calls = []
+    try:
+        globals()["TALKONLY_RECHECK_SECS"] = 300
+        TALKONLY_STATE["speechbrain"] = None
+        TALKONLY_STATE["probedAt"] = 0
+        TALKONLY_STATE["installTried"] = True
+
+        def fake_no(py=None):
+            calls.append("no")
+            return False, "missing"
+
+        globals()["_probe_speechbrain"] = fake_no
+        assert speechbrain_available() is False and calls == ["no"]
+        assert speechbrain_available() is False and calls == ["no"]  # cached
+        TALKONLY_STATE["probedAt"] = time.time() - 301
+
+        def fake_yes(py=None):
+            calls.append("yes")
+            return True, None
+
+        globals()["_probe_speechbrain"] = fake_yes
+        assert speechbrain_available() is True and calls[-1] == "yes"
+        n = len(calls)
+        assert speechbrain_available() is True and len(calls) == n  # True stays cached
+        assert ensure_speechbrain() is True and len(calls) == n + 1  # a job probes again
+        TALKONLY_STATE["speechbrain"] = False
+        TALKONLY_STATE["probedAt"] = time.time()
+        assert speechbrain_available() is False and len(calls) == n + 1
+        assert speechbrain_available(force=True) is True  # installing later, no restart
+    finally:
+        globals()["_probe_speechbrain"] = prev_probe
+        globals()["TALKONLY_RECHECK_SECS"] = prev_ttl
+        TALKONLY_STATE.clear()
+        TALKONLY_STATE.update(prev_state)
+
+    # priority ordering, including a top computer that is offline or late
+    prev_pri = send_priority_setting()
+    prev_vq = voice_quality_pref()
+    prev_demucs = globals()["demucs_available"]
+    prev_probe_media = globals()["probe_media"]
+    global REC_DIR, DRIVE_PARTS_DIR, PIPELINE_FILE
+    prev_g = (REC_DIR, DRIVE_PARTS_DIR, PIPELINE_FILE)
+    with PIPELINE_LOCK:
+        prev_p = {k: (json.loads(json.dumps(PIPELINE.get(k))) if k in PIPELINE else None)
+                  for k in ("sendPriority", "voiceQuality", "oneCopy", "originals")}
+    try:
+        with _tmp81.TemporaryDirectory(prefix="tar-681-") as td:
+            td = Path(td)
+            REC_DIR = td / "rec"
+            DRIVE_PARTS_DIR = REC_DIR / "Drive parts"
+            PIPELINE_FILE = REC_DIR / ".drive-pipeline.json"
+            REC_DIR.mkdir(parents=True)
+            status = td / "Twitch" / STATUS_SUBDIR
+            status.mkdir(parents=True)
+            (td / "Twitch" / ORIGINALS_SUBDIR).mkdir(parents=True)
+            now = time.time()
+            user = "selftest681"
+            rec = f"{user}-Sat-2026-11-07T21-02-46.ogg"
+            _u, start = parse_recording_stamp(rec)
+            assert start, rec
+
+            def write_peer(filename, doc):
+                (status / filename).write_text(json.dumps(doc), encoding="utf-8")
+
+            def base_peer(computer, priority, **extra):
+                doc = {
+                    "computer": computer, "updatedAtEpoch": now, "helperVersion": "6.81",
+                    "sendPriority": priority,
+                    "autoRecArmed": [user], "recording": [],
+                    "recentRecordings": [{"name": rec}],
+                    "voiceParts": {"quality": "fast", "perUser": {}, "offFor": [], "qualityOneCopy": True},
+                    "drive": {"found": True, "autoSend": True, "oneCopyPerStream": True, "recentDeliveries": []},
+                    "voiceRemoval": {"running": 0, "active": []},
+                    "missingParts": {"enabled": True, "pending": [
+                        {"username": user, "startEpoch": start, "durationSecs": 3600}], "started": []},
+                }
+                doc.update(extra)
+                return doc
+
+            with PIPELINE_LOCK:
+                PIPELINE["sendPriority"] = None
+                PIPELINE["voiceQuality"] = "fast"
+                PIPELINE["oneCopy"] = True
+                PIPELINE["originals"] = {}
+            # unset everywhere: name order (000-… is ahead only when our name sorts after it)
+            write_peer("000-peer681.json", base_peer("000-peer681", None))
+            ahead, _busy = _peer_missing_parts_view(str(td / "Twitch"), user, start, 3600, now)
+            slot, first, first_pri = original_send_slot(str(td / "Twitch"), user, now=now)
+            if computer_name().lower() > "000-peer681":
+                assert ahead == 1, ahead
+                assert slot == 1 and first == "000-peer681" and not first_pri, (slot, first, first_pri)
+            # our priority beats an alphabetically-earlier computer that has none
+            with PIPELINE_LOCK:
+                PIPELINE["sendPriority"] = 100
+            ahead, _busy = _peer_missing_parts_view(str(td / "Twitch"), user, start, 3600, now)
+            slot, first, _fp = original_send_slot(str(td / "Twitch"), user, now=now)
+            assert ahead == 0 and slot == 0 and first == computer_name(), (ahead, slot, first)
+            # a higher priority is first even when its name sorts later; two peers → we are third
+            write_peer("zzz-high.json", base_peer("zzz-high", 200))
+            write_peer("mmm-mid.json", base_peer("mmm-mid", 150))
+            slot, first, first_pri = original_send_slot(str(td / "Twitch"), user, now=now)
+            assert slot == 2 and first == "zzz-high" and first_pri == 200, (slot, first, first_pri)
+            ahead, _busy = _peer_missing_parts_view(str(td / "Twitch"), user, start, 3600, now)
+            assert ahead == 2, ahead
+            # top priority offline (status quiet ~15 min) → next computer is us, nobody ahead
+            for fn, comp, pri in (("zzz-high.json", "zzz-high", 200), ("mmm-mid.json", "mmm-mid", 150)):
+                write_peer(fn, base_peer(comp, pri, updatedAtEpoch=now - PRIORITY_QUIET_SECS - 30))
+            write_peer("000-peer681.json", base_peer("000-peer681", None,
+                                                     updatedAtEpoch=now - PRIORITY_QUIET_SECS - 30))
+            slot, first, _fp = original_send_slot(str(td / "Twitch"), user, now=now)
+            ahead, _busy = _peer_missing_parts_view(str(td / "Twitch"), user, start, 3600, now)
+            assert slot == 0 and first == computer_name() and ahead == 0, (slot, first, ahead)
+            # quality still wins: a Fast computer with a huge priority is not ahead of All voices
+            globals()["demucs_available"] = lambda: True
+            with PIPELINE_LOCK:
+                PIPELINE["voiceQuality"] = "better"
+                PIPELINE["sendPriority"] = 10
+            write_peer("fast-boss.json", base_peer("fast-boss", 999, updatedAtEpoch=now))
+            ahead, _busy = _peer_missing_parts_view(str(td / "Twitch"), user, start, 3600, now)
+            assert ahead == 0, ahead
+            assert higher_priority_part_peer(str(td / "Twitch"), user, start, 3600, "better", now=now) is None
+            # same quality, higher priority, has the stream → hold; actively removing voice → long hold
+            write_peer("mac-mini.json", base_peer(
+                "Mac-mini", 40, updatedAtEpoch=now,
+                voiceParts={"quality": "better", "perUser": {}, "offFor": [], "qualityOneCopy": True}))
+            peer = higher_priority_part_peer(str(td / "Twitch"), user, start, 3600, "better", now=now)
+            assert peer == ("Mac-mini", False), peer
+            action, name, limit, left = priority_peer_decision(peer, 0)
+            assert action == "wait" and name == "Mac-mini" and limit == PRIORITY_START_GRACE_SECS and left > 0
+            assert priority_peer_decision(peer, PRIORITY_START_GRACE_SECS + 1)[0] == "go"  # late: grace ran out
+            write_peer("mac-mini.json", base_peer(
+                "Mac-mini", 40, updatedAtEpoch=now,
+                voiceParts={"quality": "better", "perUser": {}, "offFor": [], "qualityOneCopy": True},
+                voiceRemoval={"running": 1, "active": [
+                    {"username": user, "name": rec, "status": "running", "phase": "demucs"}]}))
+            peer = higher_priority_part_peer(str(td / "Twitch"), user, start, 3600, "better", now=now)
+            assert peer == ("Mac-mini", True), peer
+            assert priority_peer_decision(peer, PRIORITY_START_GRACE_SECS + 5)[0] == "wait"
+            assert priority_peer_decision(peer, PRIORITY_DEMUCS_HOLD_SECS + 1)[0] == "go"
+            # holding for us is not "actively removing voice"
+            write_peer("mac-mini.json", base_peer(
+                "Mac-mini", 40, updatedAtEpoch=now,
+                voiceParts={"quality": "better", "perUser": {}, "offFor": [], "qualityOneCopy": True},
+                voiceRemoval={"running": 0, "active": [
+                    {"username": user, "name": rec, "status": "queued", "phase": "priority-hold"}]}))
+            assert higher_priority_part_peer(str(td / "Twitch"), user, start, 3600, "better", now=now) == ("Mac-mini", False)
+            # failed delivery, or a quiet status, does not block
+            write_peer("mac-mini.json", base_peer(
+                "Mac-mini", 40, updatedAtEpoch=now,
+                voiceParts={"quality": "better", "perUser": {}, "offFor": [], "qualityOneCopy": True},
+                drive={"found": True, "autoSend": True, "oneCopyPerStream": True,
+                       "recentDeliveries": [{"base": rec, "status": "error"}]}))
+            assert higher_priority_part_peer(str(td / "Twitch"), user, start, 3600, "better", now=now) is None
+            write_peer("mac-mini.json", base_peer(
+                "Mac-mini", 40, updatedAtEpoch=now - PRIORITY_QUIET_SECS - 5,
+                voiceParts={"quality": "better", "perUser": {}, "offFor": [], "qualityOneCopy": True}))
+            assert higher_priority_part_peer(str(td / "Twitch"), user, start, 3600, "better", now=now) is None
+            # equal priority (including both unset) does not hold Demucs
+            with PIPELINE_LOCK:
+                PIPELINE["sendPriority"] = 40
+            write_peer("mac-mini.json", base_peer(
+                "Mac-mini", 40, updatedAtEpoch=now,
+                voiceParts={"quality": "better", "perUser": {}, "offFor": [], "qualityOneCopy": True}))
+            assert higher_priority_part_peer(str(td / "Twitch"), user, start, 3600, "better", now=now) is None
+            with PIPELINE_LOCK:
+                PIPELINE["sendPriority"] = None
+            write_peer("mac-mini.json", base_peer(
+                "Mac-mini", None, updatedAtEpoch=now,
+                voiceParts={"quality": "better", "perUser": {}, "offFor": [], "qualityOneCopy": True}))
+            assert higher_priority_part_peer(str(td / "Twitch"), user, start, 3600, "better", now=now) is None
+            assert priority_peer_decision(None, 0)[0] == "go"
+
+            # originals gate: higher computer online → held; offline → send now; late → send after the stagger
+            # (drop the Fast high-priority peer so it is not the one that wins the original line)
+            try:
+                (status / "fast-boss.json").unlink()
+            except OSError:
+                pass
+            if originals_one_copy_enabled():
+                globals()["probe_media"] = lambda _p: {"duration": 3600.0}
+                oname = rec
+                (REC_DIR / oname).write_bytes(b"r" * 5000)
+                with PIPELINE_LOCK:
+                    PIPELINE["sendPriority"] = 10
+                    PIPELINE["oneCopy"] = True
+                    PIPELINE["originals"] = {}
+                write_peer("mac-mini.json", base_peer("Mac-mini", 40, updatedAtEpoch=now))
+                register_original(oname, user, "stream")
+                with PIPELINE_LOCK:
+                    d = dict(PIPELINE["originals"][oname])
+                r = original_one_copy_gate(oname, d, str(td / "Twitch"), REC_DIR / oname, now=now)
+                assert r and r.get("skip") and r["snap"]["status"] == "held", r
+                assert "Mac-mini" in (r["snap"].get("note") or "") and "send priority 40" in r["snap"]["note"]
+                with PIPELINE_LOCK:
+                    d2 = dict(PIPELINE["originals"][oname])
+                r2 = original_one_copy_gate(oname, d2, str(td / "Twitch"), REC_DIR / oname,
+                                            now=now + ORIGINAL_STAGGER_SECS + 5)
+                assert isinstance(r2, dict) and not r2.get("skip"), r2  # late: stagger ran out, send ours
+                # top computer offline → this one sends immediately
+                write_peer("mac-mini.json", base_peer("Mac-mini", 40,
+                                                      updatedAtEpoch=now - PRIORITY_QUIET_SECS - 30))
+                with PIPELINE_LOCK:
+                    PIPELINE["originals"] = {}
+                register_original(oname, user, "stream")
+                with PIPELINE_LOCK:
+                    d3 = dict(PIPELINE["originals"][oname])
+                r3 = original_one_copy_gate(oname, d3, str(td / "Twitch"), REC_DIR / oname, now=now)
+                assert isinstance(r3, dict) and not r3.get("skip"), r3
+
+            # status file shows the priority (and "not set")
+            with PIPELINE_LOCK:
+                PIPELINE["sendPriority"] = 40
+            doc = build_status_doc(now)
+            assert doc.get("sendPriority") == 40, doc.get("sendPriority")
+            txt = render_status_text(doc)
+            assert "Send priority: 40" in txt, txt
+            with PIPELINE_LOCK:
+                PIPELINE["sendPriority"] = None
+            doc = build_status_doc(now)
+            assert doc.get("sendPriority") is None
+            assert "Send priority: not set" in render_status_text(doc)
+            assert "active" in (doc.get("voiceRemoval") or {})
+
+            # real ffmpeg: production splitter writes chunks whose headers Demucs can read without ffprobe
+            ff = which_ffmpeg()
+            if ff:
+                src = td / "src.flac"
+                r = subprocess.run(
+                    [ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                     "-i", "sine=frequency=440:sample_rate=44100:duration=25",
+                     "-ac", "2", "-c:a", "flac", str(src)],
+                    capture_output=True, timeout=60)
+                assert r.returncode == 0 and src.is_file(), r.stderr
+                raw_dir = td / "raw"
+                raw_dir.mkdir()
+                r = subprocess.run(
+                    [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+                     "-vn", "-map", "0:a:0", "-ac", "2", "-ar", "44100", "-c:a", "flac",
+                     "-f", "segment", "-segment_time", "10", "-reset_timestamps", "1",
+                     str(raw_dir / "c%04d.flac")],
+                    capture_output=True, timeout=60)
+                assert r.returncode == 0, r.stderr
+                raw = sorted(raw_dir.glob("c*.flac"))
+                assert len(raw) >= 2, raw
+                if any(flac_header_needs_repair(c, 10) for c in raw):
+                    ripped = td / "ripped"
+                    ripped.mkdir()
+                    for c in raw:
+                        (ripped / c.name).write_bytes(c.read_bytes())
+
+                    def run(cmd, timeout=1800):
+                        rr = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+                        return rr.returncode, (rr.stderr or b"").decode("utf-8", "replace")[-400:]
+
+                    finalize_flac_chunk_headers(ff, sorted(ripped.glob("*.flac")), 10, run)
+                    for c in ripped.glob("*.flac"):
+                        assert not flac_header_needs_repair(c, 10), (c.name, flac_streaminfo_samples(c))
+
+                def run2(cmd, timeout=1800):
+                    rr = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+                    return rr.returncode, (rr.stderr or b"").decode("utf-8", "replace")[-400:]
+
+                chunks = segment_sources_to_flac(ff, [src], td / "chunks", 10, run2)
+                assert len(chunks) >= 2, chunks
+                total = 0.0
+                src_sr, src_n = flac_streaminfo_samples(src)
+                for c in chunks:
+                    sr, n = flac_streaminfo_samples(c)
+                    assert sr and n and not flac_header_needs_repair(c, 10), (c.name, sr, n)
+                    total += n / float(sr)
+                assert abs(total - (src_n / float(src_sr))) < 1.0, (total, src_n, src_sr)
+    finally:
+        globals()["demucs_available"] = prev_demucs
+        globals()["probe_media"] = prev_probe_media
+        REC_DIR, DRIVE_PARTS_DIR, PIPELINE_FILE = prev_g
+        with PIPELINE_LOCK:
+            for k, v in prev_p.items():
+                if v is None:
+                    PIPELINE.pop(k, None)
+                else:
+                    PIPELINE[k] = v
+
+
 def _self_test_v678():
     """v6.78: failed voice removal is remembered, shown, peers see it, Fast fallback once, resolve."""
     import tempfile as _tmp78
@@ -12100,7 +12584,9 @@ def _manifest_same_broadcast(doc, user, start, duration):
 
 def _my_parts_rank_key(user):
     q = resolve_voice_quality(None, username=user)[0]
-    return (-_voice_rank(q), computer_name().lower())
+    # v6.81: quality, then send priority (higher first), then name. Priority 0 everywhere
+    # keeps the v6.79 order (Demucs first, then computer name).
+    return (-_voice_rank(q), -my_send_priority(), computer_name().lower())
 
 
 def _peer_missing_parts_view(target, user, start, duration, now=None):
@@ -12126,10 +12612,11 @@ def _peer_missing_parts_view(target, user, start, duration, now=None):
         comp = str(doc.get("computer") or "")
         if not comp or comp.lower() in mine:
             continue
-        try:
-            if now - float(doc.get("updatedAtEpoch") or 0) >= ORIGINAL_PEER_FRESH_SECS:
-                continue
-        except (TypeError, ValueError):
+        pri = _doc_send_priority(doc)
+        # v6.81: a computer with a send priority (or us, when we have one) is "quiet" after
+        # ~15 min. With every priority unset, the v6.79 20 min window is unchanged.
+        window = PRIORITY_QUIET_SECS if (my_send_priority() != 0 or pri != 0) else ORIGINAL_PEER_FRESH_SECS
+        if not _peer_status_fresh(doc, now, window):
             continue
         vr = doc.get("voiceRemoval") or {}
         if int(vr.get("running") or 0) > 0 and _peer_has_stream(doc, user, start, duration):
@@ -12156,7 +12643,7 @@ def _peer_missing_parts_view(target, user, start, duration, now=None):
             continue
         q = (doc.get("voiceParts") or {}).get("perUser", {}).get(str(user).lower()) or \
             (doc.get("voiceParts") or {}).get("quality")
-        if (-_voice_rank(q), comp.lower()) < me_key:
+        if (-_voice_rank(q), -pri, comp.lower()) < me_key:
             ahead += 1
     return ahead, busy
 
@@ -13601,6 +14088,279 @@ def better_peer_for(target, user, start, duration, now=None):
     return None
 
 
+# ─── v6.81: PER-COMPUTER SEND PRIORITY ────────────────────────────────────────────────────────────
+# Originals were ordered by computer name A→Z, so Erics-14-Silver-Bullet (a laptop, often in a
+# backpack) sent before Quiques-Mach-1, and the M4 Mac mini ('Mac-mini') was not first. Voice
+# removal had no computer order at all: every machine started Demucs together and the first
+# finished set won. sendPriority is a whole number on this computer (POST /api/pipeline/prefs
+# {"sendPriority": 40}, or blank to leave it unset). Higher sends first, then computer name.
+# Unset on every computer is priority 0 for everyone, which is exactly today's name order for
+# originals and no Demucs hold. A computer that is off, asleep, or whose status file is older
+# than ~15 min is not in line. A lower computer waits 20 min for a higher one that has the stream
+# but has not started voice removal, and up to 6 h while that computer is actually removing voice,
+# then does the work itself. Quality still wins: Talk only / All voices outrank Fast.
+PRIORITY_QUIET_SECS = _env_secs("TWITCH_RECORDER_PRIORITY_QUIET_SECS", 15 * 60, 30)
+PRIORITY_START_GRACE_SECS = _env_secs("TWITCH_RECORDER_PRIORITY_START_GRACE_SECS", 20 * 60, 0)
+PRIORITY_DEMUCS_HOLD_SECS = _env_secs("TWITCH_RECORDER_PRIORITY_DEMUCS_HOLD_SECS", 6 * 3600, 0)
+PRIORITY_MIN_VERSION = (6, 81)
+
+
+def _coerce_send_priority(raw, strict=False):
+    """None clears / unset. An int is a priority (higher sends first). strict raises ValueError."""
+    if raw is None or raw is False or raw == "":
+        return None
+    if isinstance(raw, bool) or (isinstance(raw, float) and not float(raw).is_integer()):
+        if strict:
+            raise ValueError("sendPriority must be a whole number, or null to clear it")
+        return None
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("sendPriority must be a whole number, or null to clear it")
+        return None
+    if n < -100000 or n > 100000:
+        if strict:
+            raise ValueError("sendPriority must be between -100000 and 100000")
+        return None
+    return n
+
+
+def send_priority_setting():
+    """This computer's saved priority, or None when it was never set."""
+    with PIPELINE_LOCK:
+        return _coerce_send_priority(PIPELINE.get("sendPriority"))
+
+
+def my_send_priority():
+    """0 when unset, so every computer with no priority still sorts by name."""
+    return send_priority_setting() or 0
+
+
+def _doc_send_priority(doc):
+    if not isinstance(doc, dict):
+        return 0
+    return _coerce_send_priority(doc.get("sendPriority")) or 0
+
+
+def send_order_key(priority, name):
+    """Higher priority first, then computer name A→Z. All zeros = name order."""
+    try:
+        pri = int(priority or 0)
+    except (TypeError, ValueError):
+        pri = 0
+    return (-pri, str(name or "").lower())
+
+
+def _peer_status_fresh(doc, now, window):
+    try:
+        return now - float(doc.get("updatedAtEpoch") or 0) < float(window)
+    except (TypeError, ValueError):
+        return False
+
+
+def _peer_processing_stream(doc, user, start, duration):
+    """True when the peer's status lists a voice-removal job for this broadcast (not merely holding)."""
+    vr = doc.get("voiceRemoval") if isinstance(doc, dict) else None
+    if not isinstance(vr, dict):
+        return False
+    u = str(user or "").lower()
+    for j in vr.get("active") or []:
+        if not isinstance(j, dict):
+            continue
+        if str(j.get("phase") or "") == "priority-hold":
+            continue
+        if str(j.get("status") or "") not in ("queued", "running"):
+            continue
+        if str(j.get("username") or "").lower() == u and u:
+            return True
+        nm = j.get("name")
+        if nm and _peer_has_stream({"recording": [], "recentRecordings": [{"name": nm}]},
+                                   user, start, float(duration or 0)):
+            return True
+    return False
+
+
+def voice_removal_active_snapshot():
+    """Jobs this computer is removing voice for (other computers read this). Priority-hold is listed
+    so a peer can see we have not started Demucs yet."""
+    out = []
+    with MUSIC_JOBS_LOCK:
+        jobs = list(MUSIC_JOBS.values())
+    for j in jobs:
+        st = j.get("status") or ""
+        if st not in ("queued", "running"):
+            continue
+        out.append({
+            "username": j.get("username") or j.get("streamer") or None,
+            "name": j.get("name"),
+            "quality": j.get("quality"),
+            "phase": j.get("phase"),
+            "status": st,
+            "source": j.get("source"),
+        })
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _iter_status_docs(target):
+    try:
+        folder = Path(target) / STATUS_SUBDIR
+        paths = sorted(folder.glob("*.json"))
+    except OSError:
+        return
+    for p in paths:
+        if p.name.startswith("."):
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict):
+            yield doc
+
+
+def higher_priority_part_peer(target, user, start, duration, my_quality, now=None):
+    """(computer, actively_removing_voice) for the highest-priority live peer that should make
+    this stream's parts instead of us, or None.
+
+    A peer counts only when it is v6.81+, status is fresher than ~15 min, its send priority is
+    strictly higher, it has this stream, it will auto-send one copy, it has not already failed
+    this broadcast, and its voice-removal quality is at least as good as ours (Fast never blocks
+    All voices / Talk only). Equal priorities — including everyone unset — return None, so Demucs
+    is not held back when no priority is set."""
+    if not target or not user or not start or not _voice_rank(my_quality):
+        return None
+    now = time.time() if now is None else now
+    mine = my_computer_names()
+    my_pri = my_send_priority()
+    u = str(user).lower()
+    best = None  # (order key, name, active)
+    try:
+        duration = float(duration or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    for doc in _iter_status_docs(target):
+        comp = str(doc.get("computer") or "")
+        if not comp or comp.lower() in mine:
+            continue
+        if not _peer_status_fresh(doc, now, PRIORITY_QUIET_SECS):
+            continue
+        if _parse_version_tuple(str(doc.get("helperVersion") or "0")) < PRIORITY_MIN_VERSION:
+            continue
+        pri = _doc_send_priority(doc)
+        if pri <= my_pri:
+            continue
+        vq = doc.get("voiceParts") or {}
+        if not isinstance(vq, dict):
+            continue
+        q = (vq.get("perUser") or {}).get(u) or vq.get("quality")
+        if _voice_rank(q) < _voice_rank(my_quality):
+            continue
+        if u in [str(x).lower() for x in (vq.get("offFor") or [])]:
+            continue
+        drv = doc.get("drive") or {}
+        if not drv.get("autoSend") or not drv.get("oneCopyPerStream") or not drv.get("found"):
+            continue
+        if not _peer_has_stream(doc, u, start, duration):
+            continue
+        if _peer_delivery_failed(doc, u, start, duration):
+            continue
+        active = _peer_processing_stream(doc, u, start, duration)
+        key = send_order_key(pri, comp)
+        if best is None or key < best[0]:
+            best = (key, comp, active)
+    if not best:
+        return None
+    return best[1], best[2]
+
+
+def priority_peer_decision(peer, waited_secs):
+    """('wait'|'go', name or None, limit_secs, seconds_left).
+
+    No peer → go. Peer online but not yet removing voice → wait up to PRIORITY_START_GRACE_SECS.
+    Peer actually removing voice → wait up to PRIORITY_DEMUCS_HOLD_SECS. Past the limit → go."""
+    if not peer:
+        return "go", None, 0.0, 0.0
+    name, active = peer[0], bool(peer[1])
+    limit = PRIORITY_DEMUCS_HOLD_SECS if active else PRIORITY_START_GRACE_SECS
+    left = float(limit) - float(waited_secs or 0)
+    if left <= 0 or limit <= 0:
+        return "go", name, float(limit), 0.0
+    return "wait", name, float(limit), left
+
+
+def _delivery_target_now():
+    try:
+        roots = detect_drive_roots()
+        if not roots:
+            return None
+        target, _kind, err = resolve_delivery_target(roots, create=False)
+        if err or not target:
+            return None
+        return target
+    except Exception:
+        return None
+
+
+def _finish_covered_pipeline(job_id, segs, first_name, doc, cov_target):
+    cbase = music_base_stem(first_name)
+    snap = register_covered_delivery(cbase, doc, cov_target)
+    cmsg = (snap or {}).get("note") or "Already in Drive from another computer — skipped"
+    _set_music_job(job_id, status="done", phase="done", progress=cmsg, progressPct=100,
+                   deliveryStatus="covered", base=cbase, error=None, finishedAt=time.time(),
+                   retryAt=None)
+    log(f"pipeline skipped job={job_id}: {cmsg}")
+    resolve_voice_failure(segs[0] if segs else None, "covered")
+    return cmsg
+
+
+def _wait_priority_demucs(job_id, username, first_name, duration, quality, progress):
+    """Hold heavy Demucs while a higher-priority computer that has this stream is online.
+
+    Returns a (doc, target) from one_copy_precheck when that computer's parts land during the
+    wait, else None (start here). Fast jobs are not held — they are cheap, and the Fast send
+    hold still waits for an All voices set. No hold at all when one-copy is off or nobody has
+    a higher send priority (today's behavior)."""
+    if str(quality or "") not in ("better", "talkonly") or not one_copy_enabled():
+        return None
+    user, start = parse_recording_stamp(first_name)
+    user = (username or user or "").lower()
+    if not user or not start:
+        return None
+    since = time.time()
+    told = False
+    while True:
+        _check_cancel(job_id)
+        target = _delivery_target_now()
+        cov = one_copy_precheck(user, first_name, duration, quality=quality) if target else None
+        if cov:
+            return cov
+        peer = higher_priority_part_peer(target, user, start, duration, quality) if target else None
+        action, name, _limit, left = priority_peer_decision(peer, time.time() - since)
+        if action == "go":
+            if told:
+                why = (f"hold for {name} ran out" if name
+                       else "no higher-priority computer is still on this stream")
+                log(f"priority: starting voice removal for {user} here ({why})")
+            return None
+        if not told:
+            told = True
+            how = "removing voice" if peer and peer[1] else "online with this stream"
+            log(f"priority: holding Demucs for {user} while {name} (higher send priority) is {how}")
+        mins = max(1, int(round(left / 60.0)))
+        progress(f"Waiting for {name} (higher send priority) to remove voice — "
+                 f"this computer starts in about {mins} min if that one goes quiet or stalls", None)
+        _set_music_job(job_id, status="queued", phase="priority-hold",
+                       progress=f"Waiting for {name} (higher send priority)")
+        STATUS_FILE_WAKE.set()
+        nap_end = time.time() + min(20.0, max(1.0, left))
+        while time.time() < nap_end:
+            _check_cancel(job_id)
+            time.sleep(0.4)
+
+
 def fast_parts_to_upgrade(target, base, my_quality, names, user, start, duration):
     """Lower-case Drive names of another computer's same-broadcast Fast set that our better set may
     replace in place — only when that set is complete in Drive and has exactly our names."""
@@ -13656,13 +14416,15 @@ def voice_parts_snapshot():
 # computers, a fourth one failing on macbookpro). All copies finish within seconds of each other, so
 # besides the v6.50-style manifest check (<target>/Recorder status/Sent originals/<name>__<computer>.json)
 # the computers now take turns: each live helper (status file < 20 min old, v6.71+, watching or
-# recording this streamer) gets a slot by sorted computer name; slot 0 sends right away, slot N
+# recording this streamer) gets a slot by computer name; slot 0 sends right away, slot N
 # waits N × ~2.5 min ("held" — voice removal does NOT wait for it) and then skips when an
 # earlier computer's original that covers the whole of ours (within max(3 min, 2 %)) is in Drive
 # with the listed size. A shorter or missing copy never blocks ours, a fresh "sending" claim makes us
 # wait (stale after 20 min), and "Send original now" / manual sends always copy. The local original
 # is never touched. Same Settings toggle as parts (oneCopy); env TWITCH_RECORDER_ONE_COPY_ORIGINALS=0
 # turns only this part off; TWITCH_RECORDER_ORIGINAL_STAGGER_SECS (default 150) sets the slot length.
+# v6.81: when any computer has a sendPriority, the line is higher priority first and then name,
+# and a status older than ~15 min is out of the line. All priorities unset keeps this name order.
 SENT_ORIG_MANIFEST_SUBDIR = "Sent originals"
 ORIG_ONE_COPY_ENV_OFF = (os.environ.get("TWITCH_RECORDER_ONE_COPY_ORIGINALS") or "").strip() == "0"
 ORIGINAL_STAGGER_SECS = float(os.environ.get("TWITCH_RECORDER_ORIGINAL_STAGGER_SECS") or 150)
@@ -13782,40 +14544,36 @@ def _peer_watches_user(doc, user):
 
 
 def original_send_slot(target, user, now=None):
-    """(slot, first_computer): my place among live v6.71+ helpers that watch this streamer."""
+    """(slot, first_computer, first_priority): my place among live v6.71+ helpers that watch
+    this streamer. v6.81: higher sendPriority first, then name. All priorities unset (0) is
+    name order, and a peer stays in line for 20 min — same as v6.71. Once anyone has a
+    non-zero priority, a status older than ~15 min drops out of line."""
     now = time.time() if now is None else now
     me = computer_name()
     mine = my_computer_names()  # v6.75
-    names = {me.lower(): me}
+    peers = []  # (priority, name, fresh_within_quiet_window)
     try:
-        folder = Path(target) / STATUS_SUBDIR
-        for p in folder.glob("*.json"):
-            if p.name.startswith("."):
-                continue
-            try:
-                doc = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(doc, dict):
-                continue
+        for doc in _iter_status_docs(target):
             comp = str(doc.get("computer") or "")
             if not comp or comp.lower() in mine:
                 continue
-            try:
-                fresh = now - float(doc.get("updatedAtEpoch") or 0) < ORIGINAL_PEER_FRESH_SECS
-            except (TypeError, ValueError):
-                fresh = False
-            if not fresh:
+            if not _peer_status_fresh(doc, now, ORIGINAL_PEER_FRESH_SECS):
                 continue
             if _parse_version_tuple(str(doc.get("helperVersion") or "0")) < ORIGINAL_ONE_COPY_MIN_VERSION:
                 continue  # older helpers always send — waiting on them saves nothing
             if not _peer_watches_user(doc, user):
                 continue
-            names[comp.lower()] = comp
+            peers.append((_doc_send_priority(doc), comp,
+                          _peer_status_fresh(doc, now, PRIORITY_QUIET_SECS)))
     except OSError:
         pass
-    order = sorted(names)
-    return order.index(me.lower()), names[order[0]]
+    my_pri = my_send_priority()
+    if my_pri != 0 or any(pri != 0 for pri, _comp, _quiet in peers):
+        peers = [p for p in peers if p[2]]
+    order = [(my_pri, me)] + [(pri, comp) for pri, comp, _quiet in peers]
+    order.sort(key=lambda t: send_order_key(t[0], t[1]))
+    idx = next(i for i, (_pri, name) in enumerate(order) if name.lower() == me.lower())
+    return idx, order[0][1], order[0][0]
 
 
 def _orig_duration(name, d, src):
@@ -13865,13 +14623,14 @@ def original_one_copy_gate(name, d, target, src, now=None):
                                  "checking again in a minute (sends ours if theirs doesn't finish)")
         return {"skip": True, "snap": snap}
     if d.get("status") != "held":  # first look: take a turn if earlier computers might send it
-        slot, first = original_send_slot(target, user, now=now)
+        slot, first, first_pri = original_send_slot(target, user, now=now)
         if slot > 0 and ORIGINAL_STAGGER_SECS > 0:
             wait = slot * ORIGINAL_STAGGER_SECS
             ORIG_ONE_COPY_STATS["held"] += 1
-            log(f"one-copy originals: {name} slot {slot} — letting {first} send first ({wait:.0f}s)")
+            pri_bit = f" (send priority {first_pri})" if first_pri else ""
+            log(f"one-copy originals: {name} slot {slot} — letting {first}{pri_bit} send first ({wait:.0f}s)")
             snap = _orig_update(name, status="held", holdUntil=now + wait, lastAttempt=now, error=None,
-                                note=f"Letting {first} send this original first — this computer sends "
+                                note=f"Letting {first}{pri_bit} send this original first — this computer sends "
                                      f"in about {max(1, round(wait / 60))} min if it's not in Drive by then")
             STATUS_FILE_WAKE.set()
             return {"skip": True, "snap": snap}
@@ -15154,6 +15913,8 @@ def build_status_doc(now=None):
         "platform": sys.platform,
         "streamlink": bool(which_streamlink()),
         "ffmpeg": bool(which_ffmpeg()),
+        "ffprobe": bool(_which_ffprobe()),  # v6.81
+        "ffprobeHint": ffprobe_hint(),  # v6.81
         "demucs": demucs_available(),
         "diskFreeBytes": disk.get("diskFree"),
         "diskWarn": bool(disk.get("diskWarn")),
@@ -15168,7 +15929,9 @@ def build_status_doc(now=None):
         "recorderPageTwitch": page_tw if page_open else None,
         "recording": recording,
         "lastErrors": {u: _short(e) for u, e in last_errors.items()},
-        "voiceRemoval": {"running": int(q.get("running") or 0), "waiting": int(q.get("waiting") or 0)},
+        "sendPriority": send_priority_setting(),  # v6.81: null = not set (name order)
+        "voiceRemoval": {"running": int(q.get("running") or 0), "waiting": int(q.get("waiting") or 0),
+                         "active": voice_removal_active_snapshot()},  # v6.81: which stream is in Demucs
         "voiceParts": voice_parts_snapshot(),  # v6.74: other computers read this (Fast vs All voices)
         "missingParts": missing_parts_snapshot(now),  # v6.79: other computers read pending/started (take turns)
         "drive": {
@@ -15274,8 +16037,22 @@ def render_status_text(doc):
     if doc.get("computerAliases"):  # v6.75
         L.append("Same computer, older names (their status files are removed, their Drive sends count as this "
                  "computer's): " + ", ".join(doc["computerAliases"]))
-    tools = [("streamlink", doc["streamlink"]), ("ffmpeg", doc["ffmpeg"]), ("demucs", doc["demucs"])]
+    tools = [("streamlink", doc["streamlink"]), ("ffmpeg", doc["ffmpeg"]),
+             ("ffprobe", bool(doc.get("ffprobe"))), ("demucs", doc["demucs"])]
     L.append("Tools: " + ", ".join(f"{n} {'ok' if ok else 'MISSING'}" for n, ok in tools))
+    if doc.get("ffprobeHint"):  # v6.81
+        L.append(doc["ffprobeHint"])
+    sp = doc.get("sendPriority", None)
+    if "sendPriority" in doc:  # v6.81
+        if sp is None:
+            L.append("Send priority: not set — originals go in computer-name order, and every computer "
+                     "that has the stream removes voice (same as before)")
+        else:
+            L.append(f"Send priority: {sp} — a higher number sends this computer's original and music parts "
+                     f"first when it is online and has the stream. A lower one steps in if this one is off, "
+                     f"asleep, missing the stream, quiet for {int(PRIORITY_QUIET_SECS // 60)} min, or holds "
+                     f"past {int(PRIORITY_START_GRACE_SECS // 60)} min without starting "
+                     f"({int(PRIORITY_DEMUCS_HOLD_SECS // 3600)} h while it is removing voice)")
     if doc.get("streamlinkLine"):  # v6.55
         L.append(doc["streamlinkLine"])
     if doc.get("ffmpegLine"):  # v6.66
