@@ -221,7 +221,7 @@
 <div class="container"><div class="card">
   <div class="header">
     <div><h1>🎙️ Twitch Auto-Recorder</h1><p>GitHub Pages UI + local helper • Multi-streamer • Level meters • Tab-capture fallback</p></div>
-    <span class="badge">v6.80</span>
+    <span class="badge">v6.81</span>
   </div>
   <div class="tabs">
     <button class="tab active" onclick="switchTab(this,'main')">⏺ Recorder</button>
@@ -335,6 +335,9 @@
           </label>
           <label title="v6.50: when the same stream is recorded on more than one computer (e.g. the Mac and the PC as backups), only one of them sends its music-only parts to Drive. Each computer that sends leaves a small note in Recorder status/Sent parts/ in your Drive target; another computer that finds a complete set there for the same streamer and time — at least as long as its own recording — skips the voice removal and the duplicate parts (History shows &quot;In Drive from &lt;computer&gt;&quot;). If its own recording is longer (the other one missed part of the stream) it still sends. Originals still go to Drive from every computer; Re-split for Drive always sends. Every computer needs helper v6.50+ for this to work." style="margin-left:1rem">
             <input type="checkbox" id="oneCopyToggle" checked onchange="saveOneCopyToggle()"> Only one computer sends each stream's parts to Drive
+          </label>
+          <label title="v6.81: higher number sends this computer's original and its music parts first, when it is online and has the stream. Leave blank for computer-name order (how it works with no priority set). A lower computer still sends if the higher one is off, asleep, missing the stream, quiet for 15 minutes, or holds too long (20 min if it has not started voice removal, 6 h if it has). Talk only / All voices still beat Fast. Suggested: Mac-mini 40, Quiques-Mach-1 30, Erics-14-Silver-Bullet 20, ANDERSONSRIG and TulaneSLATech blank. Set it on each computer. Needs helper v6.81." style="margin-left:1rem">
+            Send priority <input id="sendPriorityInput" type="number" step="1" inputmode="numeric" placeholder="blank" onchange="saveSendPriority()" style="width:5.2rem;margin-left:.3rem;font-size:.75rem;padding:.12rem .3rem">
           </label>
         </div>
       </div>
@@ -578,7 +581,7 @@ const LS_KEY = 'twitch-auto-recorder-v4'; // keep v4 key so existing creds / Aut
 const IDB_NAME = 'twitch-auto-recorder-v6';
 const IDB_STORE = 'chunks';
 const HELPER_URL = 'http://127.0.0.1:8765';
-const UI_VERSION = '6.80'; // keep in sync with badge + HELPER_VERSION
+const UI_VERSION = '6.81'; // keep in sync with badge + HELPER_VERSION
 let histSelected=new Set(); // v6.34: multi-select finished helper/disk History names
 let cfg = { clientId:'', clientSecret:'', interval:30, notifyOptIn:false, helperQuality:'audio_only', seamlessRecordings:true, autoMusicOnly:true, drivePipeline:true, driveOriginals:true, keepAwake:true, keepAwakeArmed:false, keepAwakeSchedule:true, statusToDrive:true, autoUpdate:true, streamlinkUpdate:true, soloWatch:true, oneCopy:true, homeStreamer:'', returnHomeAfterSet:true, homeWaitMins:60, homeSwitchDelayMins:2, homeArmIfOff:false, homeBackups:'', homeOnlyGuests:false, driveLastPath:'', driveOutMode:'subfolder', driveKeepSource:false, voiceQuality:'auto' };
 let voiceQualityFromStorage=false; // v6.45
@@ -726,6 +729,8 @@ function persist(){
       streamlinkUpdate: cfg.streamlinkUpdate!==false, // v6.55
       soloWatch: cfg.soloWatch!==false, // v6.49
       oneCopy: cfg.oneCopy!==false, // v6.50
+      // v6.81: omitted until this page has seen a value (JSON.stringify drops undefined)
+      sendPriority: sendPrioritySeen ? (cfg.sendPriority==null ? null : cfg.sendPriority) : undefined,
       homeStreamer: String(cfg.homeStreamer||'').toLowerCase(),
       returnHomeAfterSet: cfg.returnHomeAfterSet!==false,
       homeWaitMins: normHomeWait(cfg.homeWaitMins), // v6.62
@@ -783,6 +788,12 @@ function restoreSettings(){
     cfg.streamlinkUpdate=data.streamlinkUpdate!==false; // v6.55 default on
     cfg.soloWatch=data.soloWatch!==false; // v6.49 default on
     cfg.oneCopy=data.oneCopy!==false; // v6.50 default on
+    // v6.81: blank = not set (name order). Helper's saved value wins until this page edits it.
+    if('sendPriority' in data){
+      sendPrioritySeen=true;
+      const n=Number(data.sendPriority);
+      cfg.sendPriority=(data.sendPriority===null || data.sendPriority==='') ? null : (Number.isFinite(n) ? Math.trunc(n) : null);
+    }
     // v6.25: home streamer + return after guest/DJ set
     cfg.homeStreamer=data.homeStreamer?String(data.homeStreamer).toLowerCase():'';
     if(typeof data.returnHomeAfterSet==='boolean') cfg.returnHomeAfterSet=data.returnHomeAfterSet;
@@ -816,6 +827,7 @@ function restoreSettings(){
       });
     }
     needsRearmNotice=true; // capture stream cannot survive reload
+    renderSendPriorityInput(); // v6.81
   }catch(e){ console.warn('restore failed', e); }
 }
 function seedDefaultStreamers(){
@@ -899,7 +911,7 @@ function markHelperDown(wasOk){
     helperActiveOnDrop=(helper.active||[]).map(function(a){ return a && a.username; }).filter(Boolean);
   }
   if(helper.version) helperPriorVersion=helper.version;
-  helper.ok=false; helper.streamlink=false; helper.ffmpeg=false; helper.seamless=false; helper.demucs=false; helper.voiceQuality=null; helper.version=''; helper.diskVersion=''; helper.pendingRestart=false; helper.demucsHint=''; helper.installHint=''; helper.updateRepo=''; helper.active=[]; helper.lastErrors={}; helper.musicDemucsQueue=null; helper.orphanTempsCleared=0; helper.orphanTempsBytes=0;
+  helper.ok=false; helper.streamlink=false; helper.ffmpeg=false; helper.ffprobe=null; helper.ffprobeHint=''; helper.seamless=false; helper.demucs=false; helper.voiceQuality=null; helper.version=''; helper.diskVersion=''; helper.pendingRestart=false; helper.demucsHint=''; helper.installHint=''; helper.updateRepo=''; helper.active=[]; helper.lastErrors={}; helper.musicDemucsQueue=null; helper.orphanTempsCleared=0; helper.orphanTempsBytes=0;
   helper.diskFree=null; helper.diskTotal=null; helper.diskWarn=false; helper.diskBlock=false;
   helper.keepAwake=null; // v6.40
   helper.statusFile=null; // v6.41
@@ -1503,6 +1515,8 @@ function pingHelperAndStatus(){
         if(sig!==statusFileSig){ statusFileSig=sig; try{ renderPipelineBox(); }catch(e){} } }
       helper.streamlink=!!d.streamlink;
       helper.ffmpeg=!!d.ffmpeg;
+      helper.ffprobe=(d.ffprobe===true)?true:(d.ffprobe===false?false:null); // v6.81
+      helper.ffprobeHint=d.ffprobeHint?String(d.ffprobeHint):'';
       helper.seamless=!!(d.seamless!=null?d.seamless:d.ffmpeg);
       helper.demucs=!!d.demucs;
       helper.voiceQuality=(d.voiceQuality && typeof d.voiceQuality==='object')?d.voiceQuality:null; // v6.45
@@ -2368,7 +2382,7 @@ function updateHelperBar(){
   const dot=document.getElementById('helperDot');
   const txt=document.getElementById('helperTxt');
   if(!dot||!txt) return;
-  const pendingBit=(helper.pendingRestart?(' · restart pending (disk v'+(helper.diskVersion||'?')+')'):'')+keepAwakeBit()+autoUpdateBit()+streamlinkBit()+ffmpegSetupBit()+twitchWatchBit(); // v6.66 ffmpeg setup bit · v6.64 twitch-watch bit · v6.40 keep-awake bit · v6.43 auto-update bit · v6.55 streamlink bit
+  const pendingBit=(helper.pendingRestart?(' · restart pending (disk v'+(helper.diskVersion||'?')+')'):'')+keepAwakeBit()+autoUpdateBit()+streamlinkBit()+ffmpegSetupBit()+ffprobeBit()+twitchWatchBit(); // v6.81 ffprobe · v6.66 ffmpeg setup bit · v6.64 twitch-watch bit · v6.40 keep-awake bit · v6.43 auto-update bit · v6.55 streamlink bit
   if(helper.ok && helper.streamlink){
     const diskBit=(helper.diskFree!=null)?(' · '+fmtDiskBytes(helper.diskFree)+' free'):'';
     const demucsBit=helper.demucs?'':(voiceReady()?' · voice removal: Fast (no demucs)':' · demucs missing');
@@ -5487,6 +5501,8 @@ let pipelineStatus=null;     // /api/pipeline/status payload
 let pipelineSeenOnce=false;
 let pipelineVoiceFails={}; // v6.78: name -> failed after-stream voice removal (from /api/health drivePipeline.voiceFailures)
 let pipelinePrefsSig='';
+let sendPrioritySeen=false; // v6.81: localStorage has a value (including an explicit blank)
+let sendPriorityFromPage=false; // v6.81: this page edited it — push to the helper; otherwise the helper wins
 function helperHasPipeline(){ return !!helper.pipeline; }
 function drivePipeActiveFor(username){
   if(cfg.drivePipeline===false) return false;
@@ -5499,7 +5515,7 @@ function pipelinePrefsBody(){
   const users={};
   const origUsers={};
   streamers.forEach(function(s){ users[s.username]=s.drivePipe!==false; origUsers[s.username]=s.driveOrig!==false; });
-  return {enabled:cfg.drivePipeline!==false, users:users, origEnabled:cfg.driveOriginals!==false, origUsers:origUsers,
+  const body={enabled:cfg.drivePipeline!==false, users:users, origEnabled:cfg.driveOriginals!==false, origUsers:origUsers,
     keepAwake:cfg.keepAwake!==false, keepAwakeArmed:cfg.keepAwakeArmed===true, // v6.40
     keepAwakeSchedule:cfg.keepAwakeSchedule!==false, // v6.52
     statusToDrive:cfg.statusToDrive!==false, // v6.41
@@ -5508,6 +5524,48 @@ function pipelinePrefsBody(){
     soloWatch:cfg.soloWatch!==false, // v6.49
     oneCopy:cfg.oneCopy!==false, // v6.50
     voiceQuality:voiceQualityReq()}; // v6.45 / v6.72
+  // v6.81: only a change made on this page is posted. Until then the helper's saved priority stands.
+  if(sendPriorityFromPage) body.sendPriority=(cfg.sendPriority==null ? null : cfg.sendPriority);
+  return body;
+}
+function renderSendPriorityInput(){
+  const el=document.getElementById('sendPriorityInput');
+  if(!el || document.activeElement===el) return;
+  el.value=(cfg.sendPriority==null || !Number.isFinite(Number(cfg.sendPriority))) ? '' : String(cfg.sendPriority);
+}
+function applyHelperSendPriority(prefs){
+  if(!prefs || !('sendPriority' in prefs) || sendPriorityFromPage) return;
+  const v=prefs.sendPriority;
+  const n=Number(v);
+  const next=(v===null || v===undefined || v==='') ? null : (Number.isFinite(n) ? Math.trunc(n) : null);
+  const changed=!sendPrioritySeen || cfg.sendPriority!==next;
+  cfg.sendPriority=next;
+  sendPrioritySeen=true;
+  renderSendPriorityInput();
+  if(changed) persist();
+}
+function saveSendPriority(){
+  const el=document.getElementById('sendPriorityInput');
+  const raw=el ? String(el.value).trim() : '';
+  if(raw==='') cfg.sendPriority=null;
+  else {
+    const n=Number(raw);
+    if(!Number.isFinite(n) || Math.trunc(n)!==n){
+      flashErr('Send priority must be a whole number. Leave it blank for computer-name order.');
+      renderSendPriorityInput();
+      return;
+    }
+    cfg.sendPriority=n;
+  }
+  sendPrioritySeen=true;
+  sendPriorityFromPage=true;
+  persist();
+  syncPipelinePrefs(true);
+  let msg=cfg.sendPriority===null
+    ? 'Send priority cleared on this computer — originals stay in computer-name order, and it does not wait to start voice removal.'
+    : ('Send priority '+cfg.sendPriority+' on this computer. A higher number sends the original and the music parts first. Suggested: Mac-mini 40, Quiques-Mach-1 30, Erics-14-Silver-Bullet 20, Windows rigs blank.');
+  if(helper.ok && helper.version && helperVerLt(helper.version,'6.81')) msg+=' Needs helper v6.81 — Check for updates → Install update.';
+  flashOk(msg);
 }
 async function syncPipelinePrefs(force){
   if(!helper.ok || !helperHasPipeline()) return;
@@ -5618,6 +5676,7 @@ function renderPipelineBox(){
   if(!el) return;
   if(!helper.ok || !helperHasPipeline()){ el.innerHTML=helper.ok?'<div class="hint">Auto-send to Drive needs helper v6.36+.</div>':''; return; }
   const ps=pipelineStatus||{};
+  applyHelperSendPriority(ps.prefs); // v6.81
   const on=cfg.drivePipeline!==false;
   let html='<div class="dp-row"><strong>Auto-send to Drive</strong>'
     +'<label style="display:flex;align-items:center;gap:.3rem;margin:0 0 0 .4rem"><input type="checkbox" '+(on?'checked':'')+' onchange="document.getElementById(\'drivePipeToggle\').checked=this.checked;saveDrivePipeToggle()"> after stream ends: remove voice → split (&lt;50 MB parts) → send</label></div>';
@@ -5978,6 +6037,11 @@ function streamlinkUpdateText(){
   return t;
 }
 // v6.66: the helper sets up a missing ffmpeg itself (portable, checksum-checked) — say what it is doing
+function ffprobeBit(){
+  // v6.81: ffmpeg is here, ffprobe is not. Voice removal still runs; say so.
+  if(!helper.ok || helper.ffprobe!==false) return '';
+  return ' · ffprobe missing (voice removal still runs — install ffprobe)';
+}
 function ffmpegSetupBit(){
   const f=helper.ffmpegSetup;
   if(!helper.ok || !f || helper.ffmpeg) return '';
